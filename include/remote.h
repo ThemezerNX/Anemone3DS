@@ -68,7 +68,10 @@ typedef struct {
     char *mime_type;
 } curl_header;
 
-bool themeplaza_browser(RemoteMode mode);
+#define THEMEZER_PAGE_FORMAT "https://3ds.themezer.net/anemone/v1/%s?page=%" JSON_INTEGER_FORMAT "&q=%s"
+
+// asks which site to browse, then opens the browser; returns whether something was downloaded
+bool browse_remote(RemoteMode mode);
 Result http_get(const char * url, char ** filename, char ** buf, u32 * size, InstallType install_type, const char * acceptable_mime_types);
 
 #endif

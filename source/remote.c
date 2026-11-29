@@ -166,6 +166,164 @@ static void load_remote_entries(Entry_List_s * list, json_t * ids_array, bool ig
     }
 }
 
+// frees a remote list's entries, including the Themezer URLs
+static void free_remote_entries(Entry_List_s * list)
+{
+    for (int i = 0; list->entries != NULL && i < list->entries_count; ++i)
+    {
+        Entry_s * entry = &list->entries[i];
+        free(entry->tz_icon_url);
+        free(entry->tz_preview_url);
+        free(entry->tz_audio_url);
+        free(entry->tz_download_url);
+        free(entry->tz_filename);
+    }
+    free(list->entries);
+    list->entries = NULL;
+    list->entries_count = 0;
+}
+
+static char * tz_strdup(json_t * item, const char * key)
+{
+    const char * value = json_string_value(json_object_get(item, key));
+    return value != NULL && value[0] != '\0' ? strdup(value) : NULL;
+}
+
+// dest is zeroed and holds `capacity` units: the last one stays the terminator
+static void tz_set_text(u16 * dest, size_t capacity, json_t * item, const char * key, const char * fallback)
+{
+    const char * text = json_string_value(json_object_get(item, key));
+    if (text == NULL || text[0] == '\0')
+        text = fallback;
+    utf8_to_utf16(dest, (const u8 *)text, capacity - 1);
+}
+
+// 48x48 ABGR pixels to the tiled RGB565 layout of SMDH icons, which copy_texture_data expects
+static void abgr_to_icon(const u8 * abgr, u16 * icon)
+{
+    for (u32 y = 0; y < 48; ++y)
+    {
+        for (u32 x = 0; x < 48; ++x)
+        {
+            const u8 * px = abgr + ((y * 48 + x) * 4);
+            const u16 rgb565 = ((px[3] & 0xF8) << 8) | ((px[2] & 0xFC) << 3) | (px[1] >> 3);
+            const u32 tile = (y / 8) * 6 + (x / 8);
+            const u32 morton = (x & 1) | ((y & 1) << 1) | ((x & 2) << 1) | ((y & 2) << 2) | ((x & 4) << 2) | ((y & 4) << 3);
+            icon[tile * 64 + morton] = rgb565;
+        }
+    }
+}
+
+// an icon that can't be decoded keeps the entry's placeholder colour; only a network failure is returned
+static Result load_themezer_icon(Entry_s * entry, C3D_Tex * into_tex, const Entry_Icon_s * icon_info)
+{
+    if (entry->tz_icon_url == NULL)
+        return 0;
+
+    char * buf = NULL;
+    u32 size = 0;
+    Result res = http_get(entry->tz_icon_url, NULL, &buf, &size, INSTALL_NONE, "image/png");
+    if (R_FAILED(res))
+        return res; // http_get leaves nothing allocated when it fails
+
+    u32 height = 0;
+    // png_to_abgr shows an error dialog for anything that isn't a PNG, so check the signature first
+    if (size >= 8 && !memcmp(buf, "\x89PNG\r\n\x1a\n", 8) && png_to_abgr(&buf, size, &height) == 48 * 48 * 4 && height == 48)
+    {
+        u16 icon[48 * 48];
+        abgr_to_icon((const u8 *)buf, icon);
+        copy_texture_data(into_tex, icon, icon_info);
+        entry->placeholder_color = 0;
+    }
+    free(buf);
+    return res;
+}
+
+static void load_themezer_list(Entry_List_s * list, json_int_t page, RemoteMode mode, InstallType loading_screen)
+{
+    static const char * const kinds[REMOTE_MODE_AMOUNT] = { "themes", "splashes", "badges" };
+
+    char * api_url = NULL;
+    asprintf(&api_url, THEMEZER_PAGE_FORMAT, kinds[mode], page, list->tp_search);
+    char * page_json = NULL;
+    u32 json_len = 0;
+    Result res = http_get(api_url, NULL, &page_json, &json_len, INSTALL_NONE, "application/json");
+    free(api_url);
+    if (R_FAILED(res))
+        return;
+
+    json_error_t error;
+    json_t * root = json_len ? json_loadb(page_json, json_len, 0, &error) : NULL;
+    free(page_json);
+    json_t * items = json_object_get(root, "items");
+    if (!json_is_array(items))
+    {
+        throw_error(language.remote.check_wifi, ERROR_LEVEL_WARNING);
+        json_decref(root);
+        return;
+    }
+
+    // the grid has one icon slot per visible entry
+    const size_t slots = list->entries_per_screen_h * list->entries_per_screen_v;
+    const size_t count = min(json_array_size(items), slots);
+    Entry_s * entries = count ? calloc(count, sizeof(Entry_s)) : NULL;
+    if (entries == NULL)
+    {
+        // keep the current page, like Theme Plaza's "No items found"
+        if (count == 0)
+        {
+            throw_error(language.remote.no_results, ERROR_LEVEL_WARNING);
+            free(list->tp_search);
+            list->tp_search = strdup(last_search);
+        }
+        json_decref(root);
+        return;
+    }
+
+    free_remote_entries(list);
+    list->entries = entries;
+    list->entries_count = count;
+    list->entries_loaded = count;
+    list->tp_current_page = page;
+    list->mode = (EntryMode) mode;
+    last_page = page;
+
+    json_t * pages = json_object_get(root, "pages");
+    list->tp_page_count = json_is_integer(pages) && json_integer_value(pages) > 0 ? json_integer_value(pages) : 1;
+
+    for (size_t i = 0; i < count; ++i)
+    {
+        json_t * item = json_array_get(items, i);
+        Entry_s * entry = &entries[i];
+
+        // never a file: only needs to be non-empty, so the preview code doesn't take it for "already loaded"
+        const char * id = json_string_value(json_object_get(item, "id"));
+        utf8_to_utf16(entry->path, (const u8 *)(id != NULL && id[0] != '\0' ? id : "themezer"), 0x105);
+
+        tz_set_text(entry->name, 0x41, item, "name", "No name");
+        tz_set_text(entry->author, 0x41, item, "author", "Unknown author");
+        tz_set_text(entry->desc, 0x81, item, "description", "No description");
+
+        entry->tz_icon_url = tz_strdup(item, "iconUrl");
+        entry->tz_preview_url = tz_strdup(item, "previewUrl");
+        entry->tz_audio_url = tz_strdup(item, "audioUrl");
+        entry->tz_download_url = tz_strdup(item, "downloadUrl");
+        entry->tz_filename = tz_strdup(item, "filename");
+
+        // shown until the icon is loaded
+        entry->placeholder_color = C2D_Color32(rand() % 255, rand() % 255, rand() % 255, 255);
+    }
+    json_decref(root);
+
+    // shortcut: icons load one by one before the page shows; a background loader would show the page sooner
+    for (size_t i = 0; i < count && !quit; ++i)
+    {
+        draw_loading_bar(i, count, loading_screen);
+        if (R_FAILED(load_themezer_icon(&entries[i], &list->icons_texture, &list->icons_info[i])))
+            break;
+    }
+}
+
 static void load_remote_list(Entry_List_s * list, json_int_t page, RemoteMode mode, bool ignore_cache)
 {
     if (page > list->tp_page_count)
@@ -183,6 +341,12 @@ static void load_remote_list(Entry_List_s * list, json_int_t page, RemoteMode mo
     else if (mode == REMOTE_MODE_BADGES)
         loading_screen = INSTALL_LOADING_REMOTE_BADGES;
     draw_install(loading_screen);
+
+    if (list->remote_provider == REMOTE_PROVIDER_THEMEZER)
+    {
+        load_themezer_list(list, page, mode, loading_screen);
+        return;
+    }
 
     char * page_json = NULL;
     char * api_url = NULL;
@@ -359,6 +523,86 @@ static void download_remote_entry(Entry_s * entry, RemoteMode mode)
     free(zip_buf);
 }
 
+// Themezer files aren't cached on the SD card: everything is loaded straight into memory
+static bool load_themezer_preview(const Entry_s * entry, C2D_Image * preview_image, Preview_Layout_s * preview_layout)
+{
+    if (entry->tz_preview_url == NULL)
+        return false;
+
+    draw_install(INSTALL_LOADING_REMOTE_PREVIEW);
+    char * preview_buf = NULL;
+    u32 preview_size = 0;
+    if (R_FAILED(http_get(entry->tz_preview_url, NULL, &preview_buf, &preview_size, INSTALL_LOADING_REMOTE_PREVIEW, "image/png")))
+        return false;
+
+    u32 height = 0;
+    const u32 abgr_size = png_to_abgr(&preview_buf, preview_size, &height);
+    const bool ret = abgr_size && load_preview_from_buffer(preview_buf, abgr_size, preview_image, preview_layout, height);
+    free(preview_buf);
+    return ret;
+}
+
+// starts playing the theme's BCSTM from memory; the player thread owns and frees the buffer
+static audio_s * load_themezer_bgm(const Entry_s * entry)
+{
+    if (entry->tz_audio_url == NULL)
+        return NULL;
+
+    draw_install(INSTALL_LOADING_REMOTE_BGM);
+    char * bgm_buf = NULL;
+    u32 bgm_size = 0;
+    if (R_FAILED(http_get(entry->tz_audio_url, NULL, &bgm_buf, &bgm_size, INSTALL_LOADING_REMOTE_BGM, "audio/bcstm, application/octet-stream")))
+        return NULL;
+
+    // only rejects what isn't a BCSTM at all; the player checks the rest
+    audio_s * audio = bgm_size >= 0x40 && !memcmp(bgm_buf, "CSTM", 4) ? calloc(1, sizeof(audio_s)) : NULL;
+    if (audio == NULL)
+    {
+        free(bgm_buf);
+        return NULL;
+    }
+
+    audio->music_buf = bgm_buf;
+    audio->music_size = bgm_size;
+    play_audio(audio);
+    if (!audio->playing_thread)
+    {
+        free(bgm_buf);
+        free(audio);
+        return NULL;
+    }
+    return audio;
+}
+
+static void download_themezer_entry(const Entry_s * entry, RemoteMode mode)
+{
+    if (entry->tz_download_url == NULL)
+        return;
+
+    char * zip_buf = NULL;
+    char * filename = NULL;
+    u32 zip_size;
+    draw_install(INSTALL_DOWNLOAD);
+    // not http_get: without Content-Disposition it names the file after the URL ("download"), and the JSON name is better
+    if (R_FAILED(http_get_with_not_found_flag(entry->tz_download_url, &filename, &zip_buf, &zip_size, INSTALL_DOWNLOAD, "application/zip, application/x-zip-compressed, application/octet-stream", true)))
+    {
+        free(filename);
+        return;
+    }
+
+    save_zip_to_sd(filename != NULL ? filename : entry->tz_filename, zip_size, zip_buf, mode);
+    free(filename);
+    free(zip_buf);
+}
+
+static void stop_remote_audio(audio_ogg_s ** ogg, audio_s ** bcstm)
+{
+    if (*ogg != NULL)
+        stop_audio_ogg(ogg);
+    if (*bcstm != NULL)
+        stop_audio(bcstm);
+}
+
 static SwkbdCallbackResult
 jump_menu_callback(void * page_number, const char ** ppMessage, const char * text, size_t textlen)
 {
@@ -462,7 +706,7 @@ static void change_selected(Entry_List_s * list, int change_value)
     list->selected_entry = newval;
 }
 
-bool themeplaza_browser(RemoteMode mode)
+static bool remote_browser(RemoteMode mode, RemoteProvider provider)
 {
     bool downloaded = false;
 
@@ -490,9 +734,11 @@ bool themeplaza_browser(RemoteMode mode)
     bool preview_mode = false;
     Preview_Layout_s preview_layout = {0};
     audio_ogg_s * audio = NULL;
+    audio_s * bcstm_audio = NULL; // Themezer BGM
 
     Entry_List_s list = { 0 };
     Entry_List_s * current_list = &list;
+    current_list->remote_provider = provider;
     current_list->tp_search = strdup("");
     last_search = strdup("");
     last_page = 1;
@@ -533,6 +779,9 @@ bool themeplaza_browser(RemoteMode mode)
     {
         if (current_list->entries == NULL)
             break;
+        // a Themezer mode switch that found nothing keeps the old list, so follow the list's mode
+        if (provider == REMOTE_PROVIDER_THEMEZER)
+            mode = (RemoteMode) current_list->mode;
 
         if (aptCheckHomePressRejected() && !home_displayed)
         {
@@ -622,7 +871,13 @@ bool themeplaza_browser(RemoteMode mode)
         if (kDown & KEY_Y)
         {
         toggle_preview:
-            if (!preview_mode)
+            if (!preview_mode && provider == REMOTE_PROVIDER_THEMEZER)
+            {
+                preview_mode = load_themezer_preview(current_entry, &preview, &preview_layout);
+                if (preview_mode && mode == REMOTE_MODE_THEMES && dspfirm)
+                    bcstm_audio = load_themezer_bgm(current_entry);
+            }
+            else if (!preview_mode)
             {
                 preview_mode = load_remote_preview(current_entry, &preview, &preview_layout);
                 if (mode == REMOTE_MODE_THEMES && dspfirm)
@@ -636,10 +891,7 @@ bool themeplaza_browser(RemoteMode mode)
             else
             {
                 preview_mode = false;
-                if (mode == REMOTE_MODE_THEMES && audio != NULL)
-                {
-                    stop_audio_ogg(&audio);
-                }
+                stop_remote_audio(&audio, &bcstm_audio);
             }
             continue;
         }
@@ -648,10 +900,7 @@ bool themeplaza_browser(RemoteMode mode)
             if (preview_mode)
             {
                 preview_mode = false;
-                if (mode == REMOTE_MODE_THEMES && audio != NULL)
-                {
-                    stop_audio_ogg(&audio);
-                }
+                stop_remote_audio(&audio, &bcstm_audio);
             }
             else
                 break;
@@ -662,7 +911,10 @@ bool themeplaza_browser(RemoteMode mode)
 
         if (kDown & KEY_A)
         {
-            download_remote_entry(current_entry, mode);
+            if (provider == REMOTE_PROVIDER_THEMEZER)
+                download_themezer_entry(current_entry, mode);
+            else
+                download_remote_entry(current_entry, mode);
             downloaded = true;
         }
         else if (kDown & KEY_X)
@@ -714,10 +966,7 @@ bool themeplaza_browser(RemoteMode mode)
                 if (preview_mode)
                 {
                     preview_mode = false;
-                    if (mode == REMOTE_MODE_THEMES && audio)
-                    {
-                        stop_audio_ogg(&audio);
-                    }
+                    stop_remote_audio(&audio, &bcstm_audio);
                     continue;
                 }
 
@@ -785,19 +1034,67 @@ bool themeplaza_browser(RemoteMode mode)
         }
     }
 
-    if (audio)
-    {
-        stop_audio_ogg(&audio);
-    }
+    stop_remote_audio(&audio, &bcstm_audio);
 
     free_preview(preview);
 
     free_icons(current_list);
-    free(current_list->entries);
+    free_remote_entries(current_list);
     free(current_list->tp_search);
     free(last_search);
 
     return downloaded;
+}
+
+static bool select_remote_provider(RemoteProvider * provider)
+{
+    while (aptMainLoop() && !quit)
+    {
+        draw_remote_provider_picker(*provider);
+
+        hidScanInput();
+        u32 kDown = hidKeysDown();
+
+        if (kDown & KEY_START)
+            quit = true;
+        else if (kDown & KEY_B)
+            return false;
+        else if (kDown & KEY_A)
+            return true;
+        else if (kDown & (KEY_LEFT | KEY_L))
+            *provider = REMOTE_PROVIDER_THEMEPLAZA;
+        else if (kDown & (KEY_RIGHT | KEY_R))
+            *provider = REMOTE_PROVIDER_THEMEZER;
+        else if (kDown & KEY_TOUCH)
+        {
+            touchPosition touch = {0};
+            hidTouchRead(&touch);
+
+            const bool card_row = touch.py >= PROVIDER_CARD_Y && touch.py < PROVIDER_CARD_Y + PROVIDER_CARD_HEIGHT;
+            if (card_row && touch.px >= PROVIDER_CARD_THEMEPLAZA_X && touch.px < PROVIDER_CARD_THEMEPLAZA_X + PROVIDER_CARD_WIDTH)
+            {
+                *provider = REMOTE_PROVIDER_THEMEPLAZA;
+                return true;
+            }
+            else if (card_row && touch.px >= PROVIDER_CARD_THEMEZER_X && touch.px < PROVIDER_CARD_THEMEZER_X + PROVIDER_CARD_WIDTH)
+            {
+                *provider = REMOTE_PROVIDER_THEMEZER;
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+bool browse_remote(RemoteMode mode)
+{
+    // remembered while the app is open
+    static RemoteProvider provider = REMOTE_PROVIDER_THEMEPLAZA;
+    if (!select_remote_provider(&provider))
+        return false;
+
+    return remote_browser(mode, provider);
 }
 
 typedef struct header

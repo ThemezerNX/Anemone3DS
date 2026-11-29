@@ -47,6 +47,12 @@ typedef struct {
     u32 placeholder_color; // doubles as not-info-loaded when == 0
 
     json_int_t tp_download_id;
+    // Themezer only (NULL for Theme Plaza and local entries); freed by free_remote_entries
+    char * tz_icon_url;
+    char * tz_preview_url;
+    char * tz_audio_url;
+    char * tz_download_url;
+    char * tz_filename;
     u16 name[0x41];
     u16 desc[0x81];
     u16 author[0x41];
@@ -84,6 +90,7 @@ typedef struct {
     json_int_t tp_current_page;
     json_int_t tp_page_count;
     char * tp_search;
+    RemoteProvider remote_provider;
     const char * loading_path;
 } Entry_List_s;
 
