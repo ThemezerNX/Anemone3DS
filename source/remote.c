@@ -1297,6 +1297,7 @@ redirect: // goto here if we need to redirect
             res = curl_http_get(url, filename, buf, size, acceptable_mime_types);
             if (R_SUCCEEDED(res))
             {
+                httpcCloseContext(&context);
                 return res;
             }
 
