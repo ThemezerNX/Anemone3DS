@@ -124,8 +124,26 @@ typedef struct {
     u32 target;
 } bcstm_reference;
 
+#define BCSTM_MAX_BLOCK_SIZE 0x10000 // real files use 0x2000; 2 channels * BUFFER_COUNT of these are allocated
+
+// true if [off, off + len) lies inside the file
+static bool in_file(const audio_s *audio, size_t off, size_t len)
+{
+    return off <= audio->music_size && len <= audio->music_size - off;
+}
+
+// ADPCM: 14 samples per 8-byte frame
+static bool samples_fit(u32 samples, u32 size)
+{
+    return samples <= size / 8 * 14;
+}
+
 int init_audio(audio_s *audio)
 {
+    audio->cursor = 0;
+    if (!in_file(audio, 0, 0x14))
+        return -1;
+
     u32 magic = read32(audio->music_buf, &audio->cursor);
     DEBUG("Loading music, music_size: %d, magic: 0x%08lx\n", audio->music_size, magic);
     audio->is_little_endian = read16(audio->music_buf, &audio->cursor) == 0xFEFF;
@@ -133,14 +151,13 @@ int init_audio(audio_s *audio)
     audio->data_offset = 0;
 
     if (magic != 0x4D545343) // CSTM
-    {
-        free(audio->music_buf);
         return -1;
-    }
 
     audio->cursor = 0x10;
     u16 sbc = read16(audio->music_buf, &audio->cursor);
     audio->cursor += 2;
+    if (!in_file(audio, audio->cursor, sbc * 12))
+        return -1;
 
     for (u16 i = 0; i < sbc; ++i)
     {
@@ -157,28 +174,19 @@ int init_audio(audio_s *audio)
 
     DEBUG("Info offset: 0x%08lx, data offset: 0x%08lx\n", audio->info_offset, audio->data_offset);
     
-    if (audio->data_offset == 0 || audio->info_offset == 0)
-    {
-        free(audio->music_buf);
+    if (audio->data_offset == 0 || audio->info_offset == 0 || !in_file(audio, audio->info_offset, 0x48))
         return -2;
-    }
 
     audio->cursor = audio->info_offset + 0x20;
 
     if (read8(audio->music_buf, &audio->cursor) != 2) // Encoding - 2 is DSP_ADPCM
-    {
-        free(audio->music_buf);
         return -3;
-    }
 
     audio->is_looping = read8(audio->music_buf, &audio->cursor);
     audio->channel_count = read8(audio->music_buf, &audio->cursor);
 
-    if (audio->channel_count > 2)
-    {
-        free(audio->music_buf);
+    if (audio->channel_count < 1 || audio->channel_count > 2)
         return -4;
-    }
 
     DEBUG("Channel count: %d, is looping: %d\n", audio->channel_count, audio->is_looping);
     
@@ -196,12 +204,34 @@ int init_audio(audio_s *audio)
     DEBUG("sample_rate: %lu, loop_start: %lu, loop_end: %lu, num_blocks: %lu, block_size: %lu, block_samples: %lu, last_block_samples: %lu, last_block_size: %lu\n", 
         audio->sample_rate, _loop_pos, _loop_end, audio->num_blocks, audio->block_size, audio->block_samples, audio->last_block_samples, audio->last_block_size);
 
+    if (audio->num_blocks == 0 || audio->block_size == 0 || audio->block_size > BCSTM_MAX_BLOCK_SIZE
+        || audio->last_block_size == 0 || audio->last_block_size > audio->block_size
+        || audio->block_samples == 0 || !samples_fit(audio->block_samples, audio->block_size)
+        || !samples_fit(audio->last_block_samples, audio->last_block_size))
+        return -5;
+
+    // the blocks fill_buffers walks: every channel's block i is stored after the previous one
+    u64 data_end = (u64)audio->data_offset + 0x20
+        + (u64)audio->channel_count * ((u64)(audio->num_blocks - 1) * audio->block_size + audio->last_block_size);
+    if (data_end > audio->music_size)
+        return -5;
+
     audio->loop_start = _loop_pos / audio->block_samples;
     audio->loop_end = (_loop_end % audio->block_samples ? audio->num_blocks : _loop_end / audio->block_samples);
+    // playback must reach loop_end, and the last block, without passing num_blocks
+    if (audio->loop_end == 0 || audio->loop_end > audio->num_blocks)
+        audio->loop_end = audio->num_blocks;
+    if (audio->loop_start >= audio->loop_end)
+        audio->loop_start = 0;
 
-    while (read32(audio->music_buf, &audio->cursor) != 0x4102); // find channel info header
+    do { // find channel info header
+        if (!in_file(audio, audio->cursor, 4))
+            return -6;
+    } while (read32(audio->music_buf, &audio->cursor) != 0x4102);
     audio->cursor -= 4;
     u32 start_table = audio->cursor - 4;
+    if (!in_file(audio, audio->cursor, audio->channel_count * 8))
+        return -6;
     bcstm_reference channel_refs[2] = {0};
     for (u8 i = 0; i < audio->channel_count; ++i)
     {
@@ -215,9 +245,13 @@ int init_audio(audio_s *audio)
     for (u8 i = 0; i < audio->channel_count; ++i)
     {
         audio->cursor = channel_refs[i].target;
+        if (!in_file(audio, audio->cursor, 8))
+            return -6;
         if (read16(audio->music_buf, &audio->cursor) != 0x300) continue; // Bad bcstm - channel info != DSP ADPCM info
         audio->cursor += 2;
         audio->cursor += read32(audio->music_buf, &audio->cursor) - 8;
+        if (!in_file(audio, audio->cursor, sizeof(unsigned short) * 16 + 2 * sizeof(ndspAdpcmData)))
+            return -6;
         memcpy(audio->adpcm_coefs[i], audio->music_buf + audio->cursor, sizeof(unsigned short) * 16);
         audio->cursor += sizeof(unsigned short) * 16;
         memcpy(&(audio->adpcm_data[i][0]), audio->music_buf + audio->cursor, sizeof(ndspAdpcmData));
@@ -232,8 +266,25 @@ int init_audio(audio_s *audio)
     return 0;
 }
 
+// frees the ndsp channels and buffers of the first `count` channels
+static void release_channels(audio_s *audio, u8 count)
+{
+    for (u8 i = 0; i < count; ++i)
+    {
+        ndspChnWaveBufClear(audio->channel[i]);
+        ndspChnReset(audio->channel[i]);
+        audio->active_channels &= ~(1 << audio->channel[i]);
+        for (u8 j = 0; j < BUFFER_COUNT; ++j) {
+            if (audio->buffer_data[i][j])
+                linearFree(audio->buffer_data[i][j]);
+            audio->buffer_data[i][j] = NULL;
+        }
+    }
+}
+
 int start_play(audio_s *audio) {
     audio->current_block = 0;
+    memset(audio->buffer_data, 0, sizeof(audio->buffer_data));
     for (u8 i = 0; i < audio->channel_count; ++i)
     {
         audio->channel[i] = 0;
@@ -241,6 +292,7 @@ int start_play(audio_s *audio) {
             audio->channel[i]++;
         }
         if (audio->channel[i] == 24) {
+            release_channels(audio, i);
             return -1;
         }
         audio->active_channels |= 1 << audio->channel[i];
@@ -277,6 +329,10 @@ int start_play(audio_s *audio) {
             memset(&(audio->wave_buf[i][j]), 0, sizeof(ndspWaveBuf));
             audio->wave_buf[i][j].status = NDSP_WBUF_DONE;
             audio->buffer_data[i][j] = linearAlloc(audio->block_size);
+            if (!audio->buffer_data[i][j]) {
+                release_channels(audio, i + 1);
+                return -1;
+            }
         }
     }
 
@@ -297,19 +353,25 @@ void fill_buffers(audio_s *audio)
             audio->cursor = audio->data_offset + 0x20 + audio->block_size * audio->channel_count * audio->loop_start;
         }
 
-        if (!audio->is_looping && audio->current_block == audio->loop_end)
+        if ((!audio->is_looping && audio->current_block == audio->loop_end) || audio->current_block >= audio->num_blocks)
         {
             audio->stop = true;
             return;
         }
 
+        u32 len = (audio->current_block == audio->num_blocks - 1) ? audio->last_block_size : audio->block_size;
         for (u8 channelIndex = 0; channelIndex < audio->channel_count; ++channelIndex)
         {
+            if (len > audio->block_size || !in_file(audio, audio->cursor, len))
+            {
+                audio->stop = true;
+                return;
+            }
             ndspWaveBuf *buf = &(audio->wave_buf[channelIndex][bufIndex]);
             memset(buf, 0, sizeof(ndspWaveBuf));
             buf->data_adpcm = audio->buffer_data[channelIndex][bufIndex];
-            memcpy(buf->data_adpcm, audio->music_buf + audio->cursor, (audio->current_block == audio->num_blocks - 1) ? audio->last_block_size : audio->block_size);
-            audio->cursor += (audio->current_block == audio->num_blocks - 1) ? audio->last_block_size : audio->block_size;
+            memcpy(buf->data_adpcm, audio->music_buf + audio->cursor, len);
+            audio->cursor += len;
             DSP_FlushDataCache(buf->data_adpcm, audio->block_size);
 
             if (audio->current_block == 0)
@@ -342,24 +404,16 @@ void update_audio(audio_s * audio)
 void thread_audio(void * data) {
     audio_s * audio = (audio_s *)data;
     int res = init_audio(audio);
-    if (res < 0)
+    DEBUG("init_audio: %d\n", res);
+    if (res == 0 && start_play(audio) == 0)
     {
-        return;
-    }
-    start_play(audio);
-    while(!audio->stop) {
-        update_audio(audio);
-    }
-    for (u8 i = 0; i < audio->channel_count; ++i)
-    {
-        ndspChnWaveBufClear(audio->channel[i]);
-        ndspChnReset(audio->channel[i]);
-        audio->active_channels &= ~(1 << audio->channel[i]);
-        for (u8 j = 0; j < BUFFER_COUNT; ++j) {
-            linearFree(audio->buffer_data[i][j]);
+        while(!audio->stop) {
+            update_audio(audio);
         }
+        release_channels(audio, audio->channel_count);
     }
     free(audio->music_buf);
+    audio->music_buf = NULL;
 }
 
 void play_audio(audio_s * audio) {
@@ -374,6 +428,8 @@ void stop_audio(audio_s ** audio_ptr) {
         threadJoin(audio->playing_thread, U64_MAX);
         threadFree(audio->playing_thread);
     }
+    else
+        free(audio->music_buf); // the thread frees it once it has started
     free(audio);
     *audio_ptr = NULL;
 }
